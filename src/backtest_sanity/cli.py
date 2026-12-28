@@ -1,4 +1,4 @@
-"""Command line: backtest-sanity costs | split, on a CSV of trades or a Freqtrade backtest result."""
+"""Command line: backtest-sanity costs | split, on a CSV of trades, a Freqtrade result or a vectorbt export."""
 from __future__ import annotations
 
 import argparse
@@ -13,6 +13,7 @@ from . import __version__
 from .costs import cost_report, net_returns
 from .freqtrade import load_freqtrade
 from .split import in_vs_out
+from .vectorbt import load_vectorbt
 
 RISK = "Backtests and paper runs do not predict results. This tool checks a backtest; it is not trading advice."
 
@@ -39,6 +40,8 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
         p.add_argument("--from-freqtrade", metavar="PATH",
                        help="read a Freqtrade backtest result instead: its results directory, a "
                             "backtest-result-*.zip or the .json inside it")
+        p.add_argument("--from-vectorbt", metavar="CSV",
+                       help="read a vectorbt export instead: pf.trades.records_readable written with .to_csv()")
         p.add_argument("--strategy", help="with --from-freqtrade: the strategy to read when the result holds several")
         p.add_argument("--fee-bps", type=float, help="exchange fee per side, in basis points (with --from-freqtrade: "
                                                      "defaults to the fee the backtest assumed)")
@@ -51,8 +54,10 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
     a = ap.parse_args(argv)
     source: dict = {}
     try:
-        if (a.trades is None) == (a.from_freqtrade is None):
-            raise ValueError("give either a trades CSV or --from-freqtrade PATH (one of them)")
+        if sum(x is not None for x in (a.trades, a.from_freqtrade, a.from_vectorbt)) != 1:
+            raise ValueError("give a trades CSV, --from-freqtrade PATH or --from-vectorbt CSV (one of them)")
+        if a.strategy and a.from_freqtrade is None:
+            raise ValueError("--strategy only applies with --from-freqtrade")
         if a.from_freqtrade:
             ft = load_freqtrade(a.from_freqtrade, a.strategy)
             trades, fee_bps = ft.trades, a.fee_bps
@@ -64,9 +69,14 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
                       "fee_from": "backtest" if a.fee_bps is None else "--fee-bps",
                       "skipped_open_trades": ft.skipped_open,
                       "funding_from": "--funding CSV" if a.funding else "freqtrade funding_fees"}
+        elif a.from_vectorbt:
+            if a.fee_bps is None:
+                raise ValueError("--fee-bps is required with --from-vectorbt")
+            vbt = load_vectorbt(a.from_vectorbt)
+            trades, fee_bps = vbt.trades, a.fee_bps
+            source = {"source": vbt.source, "skipped_open_trades": vbt.skipped_open,
+                      "funding_from": "--funding CSV" if a.funding else "none"}
         else:
-            if a.strategy:
-                raise ValueError("--strategy only applies with --from-freqtrade")
             if a.fee_bps is None:
                 raise ValueError("--fee-bps is required with a trades CSV")
             trades, fee_bps = pd.read_csv(a.trades), a.fee_bps
@@ -75,7 +85,10 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
     except (OSError, ValueError, KeyError) as e:
         out(f"error: {e}")
         return 2
-    if source and not a.json:
+    if a.from_vectorbt and not a.json:
+        out(f"vectorbt export {source['source']}: {len(net)} closed trades"
+            + (f" ({source['skipped_open_trades']} still open, left out)" if source["skipped_open_trades"] else ""))
+    if a.from_freqtrade and not a.json:
         out(f"Freqtrade result {source['source']}, strategy {source['strategy']}: {len(net)} closed trades"
             + (f" ({source['skipped_open_trades']} still open, left out)" if source["skipped_open_trades"] else ""))
         out(f"Fee per side: {source['fee_bps_used']:.2f} bps ({'from the backtest' if a.fee_bps is None else 'yours'})"

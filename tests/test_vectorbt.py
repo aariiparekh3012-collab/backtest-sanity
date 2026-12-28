@@ -1,0 +1,83 @@
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from backtest_sanity import load_vectorbt
+from backtest_sanity.cli import main
+
+# Written by vectorbt 1.2.2: two columns, each with a closed long, a closed short and an open long.
+FIXTURE = Path(__file__).parent / "fixtures" / "vectorbt_trades.csv"
+
+
+def run(argv):
+    lines = []
+    rc = main(argv, out=lines.append)
+    return rc, "\n".join(lines)
+
+
+def edited(tmp_path, change):
+    raw = pd.read_csv(FIXTURE)
+    raw = change(raw)
+    f = tmp_path / "trades.csv"
+    raw.to_csv(f, index=False)
+    return f
+
+
+def test_maps_closed_trades_and_skips_open_ones():
+    v = load_vectorbt(FIXTURE)
+    t = v.trades
+    assert len(t) == 4 and v.skipped_open == 2
+    assert list(t["side"]) == ["Long", "Short", "Long", "Short"]
+    assert list(t["symbol"]) == ["AAA", "AAA", "BBB", "BBB"]
+    assert t["entry_time"][0] == pd.Timestamp("2025-01-01", tz="UTC")
+    assert t["exit_time"][0] == pd.Timestamp("2025-01-03", tz="UTC")
+    assert (t["entry_price"][0], t["exit_price"][0]) == (10.0, 12.0)
+
+
+def test_unnamed_single_column_has_no_symbol(tmp_path):
+    f = edited(tmp_path, lambda r: r[:2].assign(Column=0))
+    assert "symbol" not in load_vectorbt(f).trades.columns
+
+
+def test_named_single_column_keeps_its_symbol(tmp_path):
+    f = edited(tmp_path, lambda r: r[:2])
+    assert list(load_vectorbt(f).trades["symbol"]) == ["AAA", "AAA"]
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda r: r.drop(columns="Status"), "missing: Status"),
+    (lambda r: r.assign(Status="Open"), "no closed trades"),
+    (lambda r: r.assign(Status="Pending"), "Open or Closed"),
+    (lambda r: r.assign(**{"Entry Timestamp": 1}), "datetime index"),
+])
+def test_rejects_unusable_files(tmp_path, change, message):
+    with pytest.raises(ValueError, match=message):
+        load_vectorbt(edited(tmp_path, change))
+
+
+def test_cli_costs_and_split():
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "10"])
+    assert rc == 0 and "4 closed trades (2 still open, left out)" in text and "Trades: 4" in text
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "10", "--json"])
+    d = json.loads(text)
+    assert rc == 0 and d["skipped_open_trades"] == 2 and d["gross_mean"] == pytest.approx((0.2 - 3 / 11 - 0.1 + 3 / 19) / 4)
+    rc, text = run(["split", "--from-vectorbt", str(FIXTURE), "--fee-bps", "10", "--holdout-from", "2025-01-05"])
+    assert rc == 0 and "Out of sample" in text
+
+
+def test_cli_matches_funding_by_symbol(tmp_path):
+    funding = tmp_path / "f.csv"
+    pd.DataFrame({"time": ["2025-01-02"], "symbol": ["AAA"], "rate": [0.01]}).to_csv(funding, index=False)
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "0", "--funding", str(funding), "--json"])
+    assert rc == 0 and json.loads(text)["funding_mean"] == pytest.approx(0.0025)
+
+
+def test_cli_input_errors():
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE)])
+    assert rc == 2 and "--fee-bps is required" in text
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--from-freqtrade", "x", "--fee-bps", "1"])
+    assert rc == 2 and "one of them" in text
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "1", "--strategy", "S"])
+    assert rc == 2 and "only applies with --from-freqtrade" in text

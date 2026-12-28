@@ -78,6 +78,25 @@ Freqtrade has its own `lookahead-analysis` and `recursive-analysis` commands; us
 strategies for lookahead. What this adds on top of a Freqtrade run is the cost and hold-out view: the break-even fee,
 the share of the edge eaten by costs, and the edge before and after a date you chose in advance.
 
+## From a vectorbt backtest
+
+Export the trades, then point either command at the file (column names as in vectorbt 1.2.2):
+
+```python
+pf.trades.records_readable.to_csv("trades.csv", index=False)
+```
+
+```
+backtest-sanity costs --from-vectorbt trades.csv --fee-bps 5
+backtest-sanity split --from-vectorbt trades.csv --fee-bps 5 --holdout-from 2025-06-01
+```
+
+- Only closed trades are used; open trades are left out and counted.
+- `--fee-bps` is required: the fees in the export are not read.
+- The average prices include any slippage the backtest applied. Add `--slippage-bps` only for slippage it did not.
+- `Column` becomes `symbol`, and all columns are pooled. With parameter combinations, export one combination at a time.
+  A funding CSV with a `symbol` column must use the same names as `Column`; trades that do not match get no funding.
+
 ## Input
 
 A CSV (or DataFrame) with one row per closed trade:
