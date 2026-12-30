@@ -92,10 +92,16 @@ backtest-sanity split --from-vectorbt trades.csv --fee-bps 5 --holdout-from 2025
 ```
 
 - Only closed trades are used; open trades are left out and counted.
+- Partial exits of one position are combined into one trade, weighted by size.
 - `--fee-bps` is required: the fees in the export are not read.
 - The average prices include any slippage the backtest applied. Add `--slippage-bps` only for slippage it did not.
-- `Column` becomes `symbol`, and all columns are pooled. With parameter combinations, export one combination at a time.
-  A funding CSV with a `symbol` column must use the same names as `Column`; trades that do not match get no funding.
+- `Column` becomes `symbol`. An export with several columns is refused unless you pass `--pool-columns`. Pool
+  separate assets, not parameter combinations: export one combination at a time.
+- A funding CSV with a `symbol` column must use the same names as `Column`; a trade without rates is an error.
+- Funding is charged on the whole position from its first entry to its last exit, which is only approximate if you
+  scaled in or out.
+- vectorbt records the bar's label as the trade time. If your bars are labelled by their opening time and filled at
+  the close, funding and the hold-out date are applied one bar early.
 
 ## Input
 

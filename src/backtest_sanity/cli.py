@@ -13,7 +13,7 @@ from . import __version__
 from .costs import cost_report, net_returns
 from .freqtrade import load_freqtrade
 from .split import in_vs_out
-from .vectorbt import load_vectorbt
+from .vectorbt import load_vectorbt, match_funding
 
 RISK = "Backtests and paper runs do not predict results. This tool checks a backtest; it is not trading advice."
 
@@ -42,6 +42,8 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
                             "backtest-result-*.zip or the .json inside it")
         p.add_argument("--from-vectorbt", metavar="CSV",
                        help="read a vectorbt export instead: pf.trades.records_readable written with .to_csv()")
+        p.add_argument("--pool-columns", action="store_true",
+                       help="with --from-vectorbt: pool the trades of several columns (assets)")
         p.add_argument("--strategy", help="with --from-freqtrade: the strategy to read when the result holds several")
         p.add_argument("--fee-bps", type=float, help="exchange fee per side, in basis points (with --from-freqtrade: "
                                                      "defaults to the fee the backtest assumed)")
@@ -58,6 +60,8 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
             raise ValueError("give a trades CSV, --from-freqtrade PATH or --from-vectorbt CSV (one of them)")
         if a.strategy and a.from_freqtrade is None:
             raise ValueError("--strategy only applies with --from-freqtrade")
+        if a.pool_columns and a.from_vectorbt is None:
+            raise ValueError("--pool-columns only applies with --from-vectorbt")
         if a.from_freqtrade:
             ft = load_freqtrade(a.from_freqtrade, a.strategy)
             trades, fee_bps = ft.trades, a.fee_bps
@@ -72,15 +76,18 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
         elif a.from_vectorbt:
             if a.fee_bps is None:
                 raise ValueError("--fee-bps is required with --from-vectorbt")
-            vbt = load_vectorbt(a.from_vectorbt)
+            vbt = load_vectorbt(a.from_vectorbt, a.pool_columns)
             trades, fee_bps = vbt.trades, a.fee_bps
-            source = {"source": vbt.source, "skipped_open_trades": vbt.skipped_open,
+            source = {"source": vbt.source, "fee_bps_used": fee_bps, "fee_from": "--fee-bps",
+                      "skipped_open_trades": vbt.skipped_open,
                       "funding_from": "--funding CSV" if a.funding else "none"}
         else:
             if a.fee_bps is None:
                 raise ValueError("--fee-bps is required with a trades CSV")
             trades, fee_bps = pd.read_csv(a.trades), a.fee_bps
         funding = pd.read_csv(a.funding) if a.funding else None
+        if a.from_vectorbt and funding is not None:
+            funding = match_funding(trades, funding)
         net = net_returns(trades, fee_bps, a.slippage_bps, funding)
     except (OSError, ValueError, KeyError) as e:
         out(f"error: {e}")
@@ -88,6 +95,8 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
     if a.from_vectorbt and not a.json:
         out(f"vectorbt export {source['source']}: {len(net)} closed trades"
             + (f" ({source['skipped_open_trades']} still open, left out)" if source["skipped_open_trades"] else ""))
+        out(f"Fee per side: {fee_bps:.2f} bps (yours; fees in the export are not read); funding from "
+            f"{source['funding_from']}")
     if a.from_freqtrade and not a.json:
         out(f"Freqtrade result {source['source']}, strategy {source['strategy']}: {len(net)} closed trades"
             + (f" ({source['skipped_open_trades']} still open, left out)" if source["skipped_open_trades"] else ""))

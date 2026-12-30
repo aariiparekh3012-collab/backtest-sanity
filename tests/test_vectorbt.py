@@ -26,7 +26,7 @@ def edited(tmp_path, change):
 
 
 def test_maps_closed_trades_and_skips_open_ones():
-    v = load_vectorbt(FIXTURE)
+    v = load_vectorbt(FIXTURE, pool_columns=True)
     t = v.trades
     assert len(t) == 4 and v.skipped_open == 2
     assert list(t["side"]) == ["Long", "Short", "Long", "Short"]
@@ -58,20 +58,69 @@ def test_rejects_unusable_files(tmp_path, change, message):
 
 
 def test_cli_costs_and_split():
-    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "10"])
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--pool-columns", "--fee-bps", "10"])
     assert rc == 0 and "4 closed trades (2 still open, left out)" in text and "Trades: 4" in text
-    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "10", "--json"])
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--pool-columns", "--fee-bps", "10", "--json"])
     d = json.loads(text)
     assert rc == 0 and d["skipped_open_trades"] == 2 and d["gross_mean"] == pytest.approx((0.2 - 3 / 11 - 0.1 + 3 / 19) / 4)
-    rc, text = run(["split", "--from-vectorbt", str(FIXTURE), "--fee-bps", "10", "--holdout-from", "2025-01-05"])
+    rc, text = run(["split", "--from-vectorbt", str(FIXTURE), "--pool-columns", "--fee-bps", "10", "--holdout-from", "2025-01-05"])
     assert rc == 0 and "Out of sample" in text
 
 
-def test_cli_matches_funding_by_symbol(tmp_path):
-    funding = tmp_path / "f.csv"
-    pd.DataFrame({"time": ["2025-01-02"], "symbol": ["AAA"], "rate": [0.01]}).to_csv(funding, index=False)
-    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "0", "--funding", str(funding), "--json"])
-    assert rc == 0 and json.loads(text)["funding_mean"] == pytest.approx(0.0025)
+def funding_file(tmp_path, symbols, rates):
+    f = tmp_path / "f.csv"
+    pd.DataFrame({"time": ["2025-01-02"] * len(symbols), "symbol": symbols, "rate": rates}).to_csv(f, index=False)
+    return str(f)
+
+
+def costs(trades, *extra):
+    return run(["costs", "--from-vectorbt", str(trades), "--fee-bps", "0", *extra])
+
+
+def test_funding_is_matched_by_symbol(tmp_path):
+    f = funding_file(tmp_path, ["AAA", "BBB"], [0.01, 0.02])
+    rc, text = costs(FIXTURE, "--pool-columns", "--funding", f, "--json")
+    assert rc == 0 and json.loads(text)["funding_mean"] == pytest.approx(0.0075)
+
+
+def test_numeric_columns_match_numeric_funding_symbols(tmp_path):
+    trades = edited(tmp_path, lambda r: r.assign(Column=(r["Column"] == "BBB").astype(int)))
+    f = funding_file(tmp_path, [0, 1], [0.01, 0.02])
+    rc, text = costs(trades, "--pool-columns", "--funding", f, "--json")
+    assert rc == 0 and json.loads(text)["funding_mean"] == pytest.approx(0.0075)
+
+
+def test_trades_without_rates_are_an_error(tmp_path):
+    rc, text = costs(FIXTURE, "--pool-columns", "--funding", funding_file(tmp_path, ["AAA"], [0.01]))
+    assert rc == 2 and "no rates for: BBB" in text
+
+
+def test_no_symbol_with_several_funding_symbols_is_an_error(tmp_path):
+    trades = edited(tmp_path, lambda r: r[:2].assign(Column=0))
+    rc, text = costs(trades, "--funding", funding_file(tmp_path, ["BTC", "ETH"], [0.01, 0.02]))
+    assert rc == 2 and "holds several" in text
+
+
+def test_several_columns_need_pool_columns():
+    rc, text = costs(FIXTURE)
+    assert rc == 2 and "2 columns (AAA, BBB)" in text
+
+
+def test_partial_exits_are_one_trade_weighted_by_size(tmp_path):
+    # 1 unit out at +10 % and 9 at -10 % of one position: it lost 8 %, not 0 %
+    trades = edited(tmp_path, lambda r: r[:2].assign(
+        **{"Size": [1, 9], "Position Id": 0, "Direction": "Long", "Avg Entry Price": 100, "Avg Exit Price": [110, 90]}))
+    t = load_vectorbt(trades).trades
+    assert len(t) == 1 and t["exit_price"][0] == pytest.approx(92.0)
+    assert t["entry_time"][0] == pd.Timestamp("2025-01-01", tz="UTC")
+    assert t["exit_time"][0] == pd.Timestamp("2025-01-06", tz="UTC")
+
+
+def test_output_names_fee_and_funding_source():
+    rc, text = costs(FIXTURE, "--pool-columns")
+    assert rc == 0 and "Fee per side: 0.00 bps" in text and "funding from none" in text
+    d = json.loads(costs(FIXTURE, "--pool-columns", "--json")[1])
+    assert d["fee_bps_used"] == 0 and d["fee_from"] == "--fee-bps"
 
 
 def test_cli_input_errors():
@@ -79,5 +128,5 @@ def test_cli_input_errors():
     assert rc == 2 and "--fee-bps is required" in text
     rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--from-freqtrade", "x", "--fee-bps", "1"])
     assert rc == 2 and "one of them" in text
-    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--fee-bps", "1", "--strategy", "S"])
+    rc, text = run(["costs", "--from-vectorbt", str(FIXTURE), "--pool-columns", "--fee-bps", "1", "--strategy", "S"])
     assert rc == 2 and "only applies with --from-freqtrade" in text

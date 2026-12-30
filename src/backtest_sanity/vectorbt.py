@@ -6,6 +6,10 @@ vectorbt itself is not imported.
 Only trades with Status "Closed" are used. A trade still open at the end of the backtest has an exit time and price in
 the export too (the last bar), so Status is what tells them apart. Column becomes symbol, unless every trade has the
 value 0, which is what an unnamed single series gets. Times without a time zone are read as UTC.
+
+vectorbt writes one row per exit. Closed rows of one position (same Column and Position Id) are combined into one trade:
+prices weighted by Size, from the first entry to the last exit. Rows from several columns are refused unless
+pool_columns is set, because they may be parameter combinations of one strategy rather than separate trades.
 """
 from __future__ import annotations
 
@@ -26,11 +30,11 @@ class VectorbtTrades:
     skipped_open: int               # trades still open at the end of the backtest, left out
 
 
-def load_vectorbt(path: Union[str, Path]) -> VectorbtTrades:
+def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> VectorbtTrades:
     """Closed trades from a vectorbt records_readable CSV, in backtest-sanity's trade columns."""
     f = Path(path)
     raw = pd.read_csv(f)
-    missing = [c for c in (*COLUMNS, "Status") if c not in raw.columns]
+    missing = [c for c in (*COLUMNS, "Status", "Size", "Position Id") if c not in raw.columns]
     if missing:
         raise ValueError(f"{f.name} is not a vectorbt trade export (records_readable); missing: {', '.join(missing)}")
     status = raw["Status"].astype(str).str.strip().str.lower()
@@ -45,8 +49,43 @@ def load_vectorbt(path: Union[str, Path]) -> VectorbtTrades:
     trades = closed[list(COLUMNS)].rename(columns=COLUMNS)
     for col in ("entry_time", "exit_time"):
         trades[col] = pd.to_datetime(trades[col], utc=True)
-    if "Column" in raw.columns:
-        symbol = raw["Column"].astype(str)
-        if not (symbol == "0").all():
-            trades["symbol"] = symbol[closed.index]
-    return VectorbtTrades(trades=trades.reset_index(drop=True), source=str(f), skipped_open=len(raw) - len(closed))
+    size = pd.to_numeric(closed["Size"], errors="raise").astype(float)
+    if not (size > 0).all():
+        raise ValueError(f"{f.name}: Size must be positive")
+    for col in ("entry_price", "exit_price"):
+        price = pd.to_numeric(trades[col], errors="raise").astype(float)
+        if not (price > 0).all():
+            raise ValueError(f"{f.name}: {col} must be positive")
+        trades[col] = price * size
+    trades["size"] = size
+    column = closed["Column"].astype(str) if "Column" in closed.columns else pd.Series("0", index=closed.index)
+    names = list(column.unique())
+    if len(names) > 1 and not pool_columns:
+        shown = ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
+        raise ValueError(f"{f.name} holds trades from {len(names)} columns ({shown}): export one column, or pool "
+                         "them with --pool-columns (not for parameter combinations of one strategy)")
+    trades["symbol"] = column
+    trades = trades.groupby([column, closed["Position Id"]], sort=False, dropna=False).agg(
+        {"entry_time": "min", "exit_time": "max", "side": "first", "entry_price": "sum", "exit_price": "sum",
+         "size": "sum", "symbol": "first"}).reset_index(drop=True)
+    for col in ("entry_price", "exit_price"):
+        trades[col] = trades[col] / trades["size"]
+    trades = trades.drop(columns="size")
+    if names == ["0"]:
+        trades = trades.drop(columns="symbol")
+    return VectorbtTrades(trades=trades, source=str(f), skipped_open=len(raw) - len(closed))
+
+
+def match_funding(trades: pd.DataFrame, funding: pd.DataFrame) -> pd.DataFrame:
+    """The funding table with symbols as text, after checking that no trade would be charged nothing or everything."""
+    if "symbol" not in funding.columns:
+        return funding
+    funding = funding.assign(symbol=funding["symbol"].astype(str))
+    if "symbol" in trades.columns:
+        missing = sorted(set(trades["symbol"]) - set(funding["symbol"]))
+        if missing:
+            raise ValueError(f"the funding CSV has no rates for: {', '.join(missing)} (its symbols: "
+                             f"{', '.join(sorted(set(funding['symbol'])))}); names must equal the export's Column")
+    elif funding["symbol"].nunique() > 1:
+        raise ValueError("the export has no symbol (Column is 0) but the funding CSV holds several: keep one")
+    return funding
