@@ -13,7 +13,7 @@ from . import __version__
 from .costs import cost_report, net_returns
 from .freqtrade import load_freqtrade
 from .split import in_vs_out
-from .vectorbt import load_vectorbt, match_funding
+from .vectorbt import load_vectorbt, match_funding, read_as_text
 
 RISK = "Backtests and paper runs do not predict results. This tool checks a backtest; it is not trading advice."
 
@@ -86,6 +86,8 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
                 raise ValueError("--fee-bps is required with a trades CSV")
             trades, fee_bps = pd.read_csv(a.trades), a.fee_bps
         funding = pd.read_csv(a.funding) if a.funding else None
+        if a.from_vectorbt and funding is not None and "symbol" in funding.columns:
+            funding["symbol"] = read_as_text(a.funding, "symbol")
         if a.from_vectorbt and funding is not None:
             funding = match_funding(trades, funding)
         net = net_returns(trades, fee_bps, a.slippage_bps, funding)

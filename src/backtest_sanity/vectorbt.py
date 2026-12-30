@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Union
 
+import numpy as np
 import pandas as pd
 
 COLUMNS = {"Entry Timestamp": "entry_time", "Exit Timestamp": "exit_time", "Direction": "side",
@@ -30,10 +31,17 @@ class VectorbtTrades:
     skipped_open: int               # trades still open at the end of the backtest, left out
 
 
+def read_as_text(path: Union[str, Path], column: str) -> pd.Series:
+    """One CSV column exactly as written: "001" stays "001" and "NA" is a name, not a missing value."""
+    return pd.read_csv(path, usecols=[column], dtype=str, keep_default_na=False)[column]
+
+
 def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> VectorbtTrades:
     """Closed trades from a vectorbt records_readable CSV, in backtest-sanity's trade columns."""
     f = Path(path)
     raw = pd.read_csv(f)
+    if "Column" in raw.columns:
+        raw["Column"] = read_as_text(f, "Column")
     missing = [c for c in (*COLUMNS, "Status", "Size", "Position Id") if c not in raw.columns]
     if missing:
         raise ValueError(f"{f.name} is not a vectorbt trade export (records_readable); missing: {', '.join(missing)}")
@@ -44,18 +52,20 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
     if closed.empty:
         raise ValueError(f"no closed trades in {f.name}")
     for col in ("Entry Timestamp", "Exit Timestamp"):
-        if pd.api.types.is_numeric_dtype(closed[col]):
+        if closed[col].isna().any():
+            raise ValueError(f"{f.name}: a closed trade has no {col}")
+        if pd.to_numeric(closed[col], errors="coerce").notna().any():      # value by value: open rows may be text
             raise ValueError(f"{col} holds numbers, not dates: run the backtest on data with a datetime index")
     trades = closed[list(COLUMNS)].rename(columns=COLUMNS)
     for col in ("entry_time", "exit_time"):
         trades[col] = pd.to_datetime(trades[col], utc=True)
     size = pd.to_numeric(closed["Size"], errors="raise").astype(float)
-    if not (size > 0).all():
-        raise ValueError(f"{f.name}: Size must be positive")
+    if not (np.isfinite(size) & (size > 0)).all():
+        raise ValueError(f"{f.name}: Size must be a positive, finite number")
     for col in ("entry_price", "exit_price"):
         price = pd.to_numeric(trades[col], errors="raise").astype(float)
-        if not (price > 0).all():
-            raise ValueError(f"{f.name}: {col} must be positive")
+        if not (np.isfinite(price) & (price > 0)).all():
+            raise ValueError(f"{f.name}: {col} must be a positive, finite number")
         trades[col] = price * size
     trades["size"] = size
     column = closed["Column"].astype(str) if "Column" in closed.columns else pd.Series("0", index=closed.index)

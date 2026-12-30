@@ -123,6 +123,41 @@ def test_output_names_fee_and_funding_source():
     assert d["fee_bps_used"] == 0 and d["fee_from"] == "--fee-bps"
 
 
+@pytest.mark.parametrize("column, value, message", [
+    ("Entry Timestamp", None, "no Entry Timestamp"),
+    ("Exit Timestamp", None, "no Exit Timestamp"),
+    ("Avg Entry Price", float("inf"), "finite"),
+    ("Avg Exit Price", float("inf"), "finite"),
+    ("Size", float("inf"), "finite"),
+])
+def test_rejects_missing_times_and_infinite_numbers(tmp_path, column, value, message):
+    def change(r):
+        r[column] = r[column].astype(object)
+        r.loc[0, column] = value
+        return r
+    with pytest.raises(ValueError, match=message):
+        load_vectorbt(edited(tmp_path, change), pool_columns=True)
+
+
+def test_rejects_a_number_date_beside_an_open_row_with_a_text_date(tmp_path):
+    def change(r):
+        r = r[r["Column"] == "AAA"].astype({"Entry Timestamp": object})
+        r.loc[0, "Entry Timestamp"] = 20250101
+        return r
+    with pytest.raises(ValueError, match="datetime index"):
+        load_vectorbt(edited(tmp_path, change))
+
+
+@pytest.mark.parametrize("symbol", ["001", "NA"])
+def test_symbols_are_read_as_text(tmp_path, symbol):
+    trades = edited(tmp_path, lambda r: r[:2].assign(Column=symbol))
+    assert list(load_vectorbt(trades).trades["symbol"]) == [symbol, symbol]
+    f = funding_file(tmp_path, [symbol, "other"], [0.01, 0.5])
+    rc, text = costs(trades, "--funding", f, "--json")
+    # the long pays 1 % on 2 January; the short opens later and pays nothing
+    assert rc == 0 and json.loads(text)["funding_mean"] == pytest.approx(0.005)
+
+
 def test_cli_input_errors():
     rc, text = run(["costs", "--from-vectorbt", str(FIXTURE)])
     assert rc == 2 and "--fee-bps is required" in text
