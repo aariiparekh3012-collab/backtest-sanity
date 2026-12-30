@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Union
+from typing import Dict, Union
 
 import numpy as np
 import pandas as pd
@@ -33,6 +33,7 @@ class VectorbtTrades:
     skipped_open: int               # positions still open at the end of the backtest, left out
     skipped_exits: int              # partial exits of those positions, left out with them
     exits: pd.DataFrame             # one row per exit used, with the position (row of trades) it belongs to
+    pooled: Dict[str, int]          # trades per column when several were pooled, else empty
 
 
 def _utc(value: object) -> pd.Timestamp:
@@ -52,7 +53,7 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
     raw = pd.read_csv(f)
     if "Column" in raw.columns:
         raw["Column"] = read_as_text(f, "Column")
-    missing = [c for c in (*COLUMNS, "Status", "Size", "Position Id") if c not in raw.columns]
+    missing = [c for c in (*COLUMNS, "Status", "Size", "Position Id", "Exit Trade Id") if c not in raw.columns]
     if missing:
         raise ValueError(f"{f.name} is not a vectorbt trade export (records_readable); missing: {', '.join(missing)}")
     status = raw["Status"].astype(str).str.strip().str.lower()
@@ -60,6 +61,8 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
         raise ValueError(f"{f.name}: Status must be Open or Closed")
     if raw["Position Id"].isna().any():
         raise ValueError(f"{f.name}: a trade has no Position Id")
+    if raw["Exit Trade Id"].isna().any() or raw["Exit Trade Id"].duplicated().any():
+        raise ValueError(f"{f.name}: Exit Trade Id is blank or repeated: are several exports joined? Read one at a time")
     column = raw["Column"].astype(str) if "Column" in raw.columns else pd.Series("0", index=raw.index)
     position = pd.MultiIndex.from_arrays([column, raw["Position Id"]])
     still_open = position.isin(position[(status == "open").to_numpy()])
@@ -100,6 +103,8 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
     number = trades.groupby([column, closed["Position Id"]], sort=False).ngroup()
     exits = trades.assign(position=number, entry_price=trades["entry_price"] / size,
                           exit_price=trades["exit_price"] / size).reset_index(drop=True)
+    if (trades["entry_time"].groupby(number.to_numpy()).nunique() > 1).any():
+        raise ValueError(f"{f.name}: the rows of one position have different entry times")
     trades = trades.groupby(number.to_numpy()).agg(
         {"entry_time": "min", "exit_time": "max", "side": "first", "entry_price": "sum", "exit_price": "sum",
          "size": "sum", "symbol": "first"}).reset_index(drop=True)
@@ -111,11 +116,12 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
         if (g["entry_time"] < g["exit_time"].cummax().shift()).any():
             raise ValueError(f"{f.name}: positions of column {name} overlap, so it holds more than one vectorbt column "
                              "(parameter combinations?): export one combination at a time")
+    pooled = {str(k): int(n) for k, n in trades["symbol"].value_counts(sort=False).items()} if len(names) > 1 else {}
     if names == ["0"]:
         trades, exits = trades.drop(columns="symbol"), exits.drop(columns="symbol")
     open_positions = len(set(position[still_open]))
     return VectorbtTrades(trades=trades, source=str(f), skipped_open=open_positions, skipped_exits=skipped_exits,
-                          exits=exits)
+                          exits=exits, pooled=pooled)
 
 
 def funding_per_position(result: VectorbtTrades, funding: pd.DataFrame) -> pd.DataFrame:
@@ -125,6 +131,14 @@ def funding_per_position(result: VectorbtTrades, funding: pd.DataFrame) -> pd.Da
     weight = exits["size"] * exits["entry_price"]
     paid = (funding_cost(exits, funding) * weight).groupby(exits["position"]).sum()
     return result.trades.assign(funding_paid=(paid / weight.groupby(exits["position"]).sum()).to_numpy())
+
+
+def straddling(result: VectorbtTrades, holdout_from: str) -> int:
+    """Positions with exits both before the hold-out date and from it on; `split` counts each by its last exit."""
+    cut = pd.Timestamp(holdout_from)
+    cut = cut.tz_localize("UTC") if cut.tzinfo is None else cut.tz_convert("UTC")
+    exits = result.exits.groupby("position")["exit_time"]
+    return int(((exits.min() < cut) & (exits.max() >= cut)).sum())
 
 
 def match_funding(trades: pd.DataFrame, funding: pd.DataFrame) -> pd.DataFrame:

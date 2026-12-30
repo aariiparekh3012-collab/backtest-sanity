@@ -100,6 +100,8 @@ backtest-sanity split --from-vectorbt trades.csv --fee-bps 5 --holdout-from 2025
 - A funding CSV with a `symbol` column must use the same names as `Column`; a trade without rates is an error.
 - The funding CSV is checked: a `symbol` column when several assets are pooled, dates rather than numbers, no blank
   or repeated rows, and rates covering every trade.
+- The output lists pooled columns, and `split` warns about positions with exits on both sides of the date.
+- Read one export at a time: joined files repeat trade IDs and are refused.
 - Each partial exit pays funding up to its own exit. Units added later are still charged from the first entry.
 - vectorbt records the bar's label as the trade time. If your bars are labelled by their opening time and filled at
   the close, funding and the hold-out date are applied one bar early.

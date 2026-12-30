@@ -113,7 +113,7 @@ def test_several_columns_need_pool_columns():
 def test_partial_exits_are_one_trade_weighted_by_size(tmp_path):
     # 1 unit out at +10 % and 9 at -10 % of one position: it lost 8 %, not 0 %
     trades = edited(tmp_path, lambda r: r[:2].assign(
-        **{"Size": [1, 9], "Position Id": 0, "Direction": "Long", "Avg Entry Price": 100, "Avg Exit Price": [110, 90]}))
+        **{"Size": [1, 9], "Position Id": 0, "Entry Timestamp": "2025-01-01", "Direction": "Long", "Avg Entry Price": 100, "Avg Exit Price": [110, 90]}))
     t = load_vectorbt(trades).trades
     assert len(t) == 1 and t["exit_price"][0] == pytest.approx(92.0)
     assert t["entry_time"][0] == pd.Timestamp("2025-01-01", tz="UTC")
@@ -233,6 +233,38 @@ def test_overlapping_positions_under_one_name_are_refused(tmp_path):
     trades = edited(tmp_path, lambda r: r.assign(Column="BTC"))
     with pytest.raises(ValueError, match="overlap"):
         load_vectorbt(trades)
+
+
+@pytest.mark.parametrize("changes, message", [
+    ({"Exit Trade Id": 0}, "blank or repeated"),
+    ({"Exit Trade Id": [0, None]}, "blank or repeated"),
+    ({"Position Id": 0, "Direction": "Long"}, "different entry times"),
+])
+def test_rejects_merged_position_ids(tmp_path, changes, message):
+    with pytest.raises(ValueError, match=message):
+        load_vectorbt(edited(tmp_path, lambda r: r[:2].assign(**changes)))
+
+
+def test_output_lists_pooled_columns():
+    assert "Pooled 2 columns: AAA (2 trades), BBB (2 trades)" in costs(FIXTURE, "--pool-columns")[1]
+    d = json.loads(costs(FIXTURE, "--pool-columns", "--json")[1])
+    assert d["pooled_columns"] == {"AAA": 2, "BBB": 2}
+
+
+def test_funding_output_states_the_scale_in_limit(tmp_path):
+    f = funding_file(tmp_path, ["AAA", "BBB"], [0.01, 0.02])
+    assert "from its first entry" in costs(FIXTURE, "--pool-columns", "--funding", f)[1]
+    assert "from its first entry" not in costs(FIXTURE, "--pool-columns")[1]
+
+
+def test_split_warns_about_positions_across_the_date(tmp_path):
+    trades = edited(tmp_path, lambda r: r[:2].assign(**{
+        "Position Id": 0, "Direction": "Long", "Entry Timestamp": "2025-01-01",
+        "Exit Timestamp": ["2025-01-03", "2025-01-06"]}))
+    args = ["split", "--from-vectorbt", str(trades), "--fee-bps", "0", "--holdout-from"]
+    assert "1 position(s) had exits both before and after" in run(args + ["2025-01-05"])[1]
+    assert "had exits both" not in run(args + ["2025-01-02"])[1]
+    assert json.loads(run(args + ["2025-01-05", "--json"])[1])["positions_straddling_holdout"] == 1
 
 
 def test_cli_input_errors():

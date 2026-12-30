@@ -13,7 +13,7 @@ from . import __version__
 from .costs import cost_report, net_returns
 from .freqtrade import load_freqtrade
 from .split import in_vs_out
-from .vectorbt import funding_per_position, load_vectorbt, read_as_text
+from .vectorbt import funding_per_position, load_vectorbt, read_as_text, straddling
 
 RISK = "Backtests and paper runs do not predict results. This tool checks a backtest; it is not trading advice."
 
@@ -81,6 +81,10 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
             source = {"source": vbt.source, "fee_bps_used": fee_bps, "fee_from": "--fee-bps",
                       "skipped_open_trades": vbt.skipped_open, "skipped_partial_exits": vbt.skipped_exits,
                       "funding_from": "--funding CSV" if a.funding else "none"}
+            if vbt.pooled:
+                source["pooled_columns"] = vbt.pooled
+            if a.funding:
+                source["funding_note"] = "units added to a position later are charged funding from its first entry"
         else:
             if a.fee_bps is None:
                 raise ValueError("--fee-bps is required with a trades CSV")
@@ -101,6 +105,10 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
                + ")" if source["skipped_open_trades"] else ""))
         out(f"Fee per side: {fee_bps:.2f} bps (yours; fees in the export are not read); funding from "
             f"{source['funding_from']}")
+        if vbt.pooled:
+            out(f"Pooled {len(vbt.pooled)} columns: " + ", ".join(f"{k} ({n} trades)" for k, n in vbt.pooled.items()))
+        if "funding_note" in source:
+            out(f"Note: {source['funding_note']}")
     if a.from_freqtrade and not a.json:
         out(f"Freqtrade result {source['source']}, strategy {source['strategy']}: {len(net)} closed trades"
             + (f" ({source['skipped_open_trades']} still open, left out)" if source["skipped_open_trades"] else ""))
@@ -125,6 +133,9 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
         except ValueError as e:
             out(f"error: {e}")
             return 2
+        across = straddling(vbt, a.holdout_from) if a.from_vectorbt else 0
+        if a.from_vectorbt:
+            source["positions_straddling_holdout"] = across
         if a.json:
             out(json.dumps(dict(s.as_dict(), **source), indent=2, default=str))
             return 0
@@ -134,6 +145,9 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
                 f"{'n/a' if p.trades == 0 else f'{p.win_rate:.1%}'}   t {_t(p.t_stat)}")
         for f in s.findings:
             out(f"- {f}")
+        if across:
+            out(f"- Warning: {across} position(s) had exits both before and after the hold-out date; each is counted "
+                "in full as out of sample.")
     out(RISK)
     return 0
 
