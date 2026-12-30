@@ -51,11 +51,10 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
     """Closed trades from a vectorbt records_readable CSV, in backtest-sanity's trade columns."""
     f = Path(path)
     raw = pd.read_csv(f)
-    if "Column" in raw.columns:
-        raw["Column"] = read_as_text(f, "Column")
-    missing = [c for c in (*COLUMNS, "Status", "Size", "Position Id", "Exit Trade Id") if c not in raw.columns]
+    missing = [c for c in (*COLUMNS, "Column", "Status", "Size", "Position Id", "Exit Trade Id") if c not in raw.columns]
     if missing:
         raise ValueError(f"{f.name} is not a vectorbt trade export (records_readable); missing: {', '.join(missing)}")
+    raw["Column"] = read_as_text(f, "Column")
     status = raw["Status"].astype(str).str.strip().str.lower()
     if not status.isin(["open", "closed"]).all():
         raise ValueError(f"{f.name}: Status must be Open or Closed")
@@ -63,7 +62,7 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
         raise ValueError(f"{f.name}: a trade has no Position Id")
     if raw["Exit Trade Id"].isna().any() or raw["Exit Trade Id"].duplicated().any():
         raise ValueError(f"{f.name}: Exit Trade Id is blank or repeated: are several exports joined? Read one at a time")
-    column = raw["Column"].astype(str) if "Column" in raw.columns else pd.Series("0", index=raw.index)
+    column = raw["Column"].astype(str)
     position = pd.MultiIndex.from_arrays([column, raw["Position Id"]])
     still_open = position.isin(position[(status == "open").to_numpy()])
     closed = raw[~still_open]

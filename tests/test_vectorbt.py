@@ -48,6 +48,7 @@ def test_named_single_column_keeps_its_symbol(tmp_path):
 
 @pytest.mark.parametrize("change, message", [
     (lambda r: r.drop(columns="Status"), "missing: Status"),
+    (lambda r: r.drop(columns="Column"), "missing: Column"),
     (lambda r: r.assign(Status="Open"), "no closed trades"),
     (lambda r: r.assign(Status="Pending"), "Open or Closed"),
     (lambda r: r.assign(**{"Entry Timestamp": 1}), "datetime index"),
