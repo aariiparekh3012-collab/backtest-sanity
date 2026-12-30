@@ -31,6 +31,12 @@ class VectorbtTrades:
     skipped_open: int               # trades still open at the end of the backtest, left out
 
 
+def _utc(value: object) -> pd.Timestamp:
+    """One time at a time: pandas writes whole and fractional seconds differently in the same column."""
+    t = pd.Timestamp(value)
+    return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+
+
 def read_as_text(path: Union[str, Path], column: str) -> pd.Series:
     """One CSV column exactly as written: "001" stays "001" and "NA" is a name, not a missing value."""
     return pd.read_csv(path, usecols=[column], dtype=str, keep_default_na=False)[column]
@@ -58,7 +64,12 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
             raise ValueError(f"{col} holds numbers, not dates: run the backtest on data with a datetime index")
     trades = closed[list(COLUMNS)].rename(columns=COLUMNS)
     for col in ("entry_time", "exit_time"):
-        trades[col] = pd.to_datetime(trades[col], utc=True)
+        trades[col] = pd.to_datetime(trades[col].map(_utc), utc=True)
+    # every row is checked here: once a position's rows are combined, a bad one can no longer be seen
+    if (trades["exit_time"] < trades["entry_time"]).any():
+        raise ValueError(f"{f.name}: a trade exits before it enters")
+    if closed["Position Id"].isna().any():
+        raise ValueError(f"{f.name}: a closed trade has no Position Id")
     size = pd.to_numeric(closed["Size"], errors="raise").astype(float)
     if not (np.isfinite(size) & (size > 0)).all():
         raise ValueError(f"{f.name}: Size must be a positive, finite number")
@@ -75,6 +86,9 @@ def load_vectorbt(path: Union[str, Path], pool_columns: bool = False) -> Vectorb
         raise ValueError(f"{f.name} holds trades from {len(names)} columns ({shown}): export one column, or pool "
                          "them with --pool-columns (not for parameter combinations of one strategy)")
     trades["symbol"] = column
+    sides = closed["Direction"].astype(str).str.strip().str.lower()
+    if (sides.groupby([column, closed["Position Id"]]).nunique() > 1).any():
+        raise ValueError(f"{f.name}: the rows of one position have different directions")
     trades = trades.groupby([column, closed["Position Id"]], sort=False, dropna=False).agg(
         {"entry_time": "min", "exit_time": "max", "side": "first", "entry_price": "sum", "exit_price": "sum",
          "size": "sum", "symbol": "first"}).reset_index(drop=True)

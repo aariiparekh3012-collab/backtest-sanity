@@ -158,6 +158,22 @@ def test_symbols_are_read_as_text(tmp_path, symbol):
     assert rc == 0 and json.loads(text)["funding_mean"] == pytest.approx(0.005)
 
 
+@pytest.mark.parametrize("changes, message", [
+    ({"Position Id": [None, None]}, "no Position Id"),
+    ({"Position Id": 0, "Direction": ["Long", "Short"]}, "different directions"),
+    ({"Position Id": 0, "Exit Timestamp": ["2025-01-09", "2025-01-02"]}, "exits before it enters"),
+])
+def test_rejects_bad_rows_before_combining_them(tmp_path, changes, message):
+    with pytest.raises(ValueError, match=message):
+        load_vectorbt(edited(tmp_path, lambda r: r[:2].assign(**changes)))
+
+
+def test_reads_whole_and_fractional_seconds_in_one_column(tmp_path):
+    times = ["2025-01-01 00:00:00+00:00", "2025-01-01 00:00:00.123000+00:00"]
+    f = edited(tmp_path, lambda r: r[:2].assign(**{"Entry Timestamp": times}))
+    assert load_vectorbt(f).trades["entry_time"][1] == pd.Timestamp(times[1])
+
+
 def test_cli_input_errors():
     rc, text = run(["costs", "--from-vectorbt", str(FIXTURE)])
     assert rc == 2 and "--fee-bps is required" in text
