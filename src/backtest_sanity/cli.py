@@ -13,7 +13,7 @@ from . import __version__
 from .costs import cost_report, net_returns
 from .freqtrade import load_freqtrade
 from .split import in_vs_out
-from .vectorbt import load_vectorbt, match_funding, read_as_text
+from .vectorbt import funding_per_position, load_vectorbt, read_as_text
 
 RISK = "Backtests and paper runs do not predict results. This tool checks a backtest; it is not trading advice."
 
@@ -79,7 +79,7 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
             vbt = load_vectorbt(a.from_vectorbt, a.pool_columns)
             trades, fee_bps = vbt.trades, a.fee_bps
             source = {"source": vbt.source, "fee_bps_used": fee_bps, "fee_from": "--fee-bps",
-                      "skipped_open_trades": vbt.skipped_open,
+                      "skipped_open_trades": vbt.skipped_open, "skipped_partial_exits": vbt.skipped_exits,
                       "funding_from": "--funding CSV" if a.funding else "none"}
         else:
             if a.fee_bps is None:
@@ -89,14 +89,16 @@ def main(argv: Optional[List[str]] = None, out: Callable[[str], None] = print) -
         if a.from_vectorbt and funding is not None and "symbol" in funding.columns:
             funding["symbol"] = read_as_text(a.funding, "symbol")
         if a.from_vectorbt and funding is not None:
-            funding = match_funding(trades, funding)
+            trades, funding = funding_per_position(vbt, funding), None
         net = net_returns(trades, fee_bps, a.slippage_bps, funding)
     except (OSError, ValueError, KeyError) as e:
         out(f"error: {e}")
         return 2
     if a.from_vectorbt and not a.json:
         out(f"vectorbt export {source['source']}: {len(net)} closed trades"
-            + (f" ({source['skipped_open_trades']} still open, left out)" if source["skipped_open_trades"] else ""))
+            + (f" ({source['skipped_open_trades']} still open, left out"
+               + (f" with {source['skipped_partial_exits']} partial exits" if source["skipped_partial_exits"] else "")
+               + ")" if source["skipped_open_trades"] else ""))
         out(f"Fee per side: {fee_bps:.2f} bps (yours; fees in the export are not read); funding from "
             f"{source['funding_from']}")
     if a.from_freqtrade and not a.json:

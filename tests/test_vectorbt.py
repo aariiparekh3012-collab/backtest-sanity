@@ -67,9 +67,13 @@ def test_cli_costs_and_split():
     assert rc == 0 and "Out of sample" in text
 
 
-def funding_file(tmp_path, symbols, rates):
-    f = tmp_path / "f.csv"
-    pd.DataFrame({"time": ["2025-01-02"] * len(symbols), "symbol": symbols, "rate": rates}).to_csv(f, index=False)
+def funding_file(tmp_path, symbols, rates, name="f.csv"):
+    """Rates every 8 hours over the whole fixture: zero except `rates`, paid on 2 January."""
+    times = pd.date_range("2025-01-01", "2025-01-09", freq="8h")
+    frames = [pd.DataFrame({"time": times, "symbol": s, "rate": [r if t == pd.Timestamp("2025-01-02") else 0.0
+                                                                 for t in times]}) for s, r in zip(symbols, rates)]
+    f = tmp_path / name
+    pd.concat(frames).to_csv(f, index=False)
     return str(f)
 
 
@@ -170,8 +174,65 @@ def test_rejects_bad_rows_before_combining_them(tmp_path, changes, message):
 
 def test_reads_whole_and_fractional_seconds_in_one_column(tmp_path):
     times = ["2025-01-01 00:00:00+00:00", "2025-01-01 00:00:00.123000+00:00"]
-    f = edited(tmp_path, lambda r: r[:2].assign(**{"Entry Timestamp": times}))
-    assert load_vectorbt(f).trades["entry_time"][1] == pd.Timestamp(times[1])
+    f = edited(tmp_path, lambda r: r[:2].assign(Column=["AAA", "BBB"], **{"Entry Timestamp": times}))
+    assert load_vectorbt(f, pool_columns=True).trades["entry_time"][1] == pd.Timestamp(times[1])
+
+
+def broken(raw, how):
+    if how == "symbol header":
+        return raw.rename(columns={"symbol": "pair"})
+    if how == "no symbol":
+        return raw[raw["symbol"] == "AAA"].drop(columns="symbol")
+    if how == "epoch":
+        return raw.assign(time=1735689600000)
+    if how == "blank time":
+        return raw.assign(time=raw["time"].where(raw.index != 0))
+    if how == "duplicate":
+        return pd.concat([raw, raw])
+    if how == "wrong period":
+        return raw.assign(time=raw["time"].str.replace("2025", "2024"))
+    if how == "stops early":
+        return raw[raw["time"] < "2025-01-03"]
+    if how == "blank rate":
+        return raw.assign(rate=raw["rate"].where(raw.index != 0))
+    return raw.assign(rate=float("inf"))
+
+
+@pytest.mark.parametrize("how, message", [
+    ("symbol header", "named symbol"), ("no symbol", "named symbol"), ("epoch", "must be dates"),
+    ("blank time", "must be dates"), ("duplicate", "two rates"), ("wrong period", "do not cover"),
+    ("stops early", "do not cover"), ("blank rate", "finite"), ("infinite rate", "finite"),
+])
+def test_rejects_bad_funding_files(tmp_path, how, message):
+    good = funding_file(tmp_path, ["AAA", "BBB"], [0.01, 0.02])
+    broken(pd.read_csv(good), how).to_csv(good, index=False)
+    rc, text = costs(FIXTURE, "--pool-columns", "--funding", good)
+    assert rc == 2 and message in text
+
+
+def test_a_partly_closed_position_is_left_out(tmp_path):
+    trades = edited(tmp_path, lambda r: r[:3].assign(**{"Position Id": [0, 1, 1], "Status": ["Closed", "Closed", "Open"]}))
+    v = load_vectorbt(trades)
+    assert len(v.trades) == 1 and v.skipped_open == 1 and v.skipped_exits == 1
+    assert "1 still open, left out with 1 partial exits" in costs(trades)[1]
+
+
+def test_each_partial_exit_pays_funding_to_its_own_exit(tmp_path):
+    # 9 of 10 units leave on 3 January, the last on 6 January; a rate on 5 January is paid by that one unit only
+    trades = edited(tmp_path, lambda r: r[:2].assign(**{
+        "Position Id": 0, "Direction": "Long", "Size": [9, 1], "Avg Entry Price": 100,
+        "Entry Timestamp": "2025-01-01", "Exit Timestamp": ["2025-01-03", "2025-01-06"]}))
+    f = funding_file(tmp_path, ["AAA"], [0.0])
+    raw = pd.read_csv(f)
+    raw.loc[raw["time"] == "2025-01-05 00:00:00", "rate"] = 0.01
+    raw.to_csv(f, index=False)
+    assert json.loads(costs(trades, "--funding", f, "--json")[1])["funding_mean"] == pytest.approx(0.001)
+
+
+def test_overlapping_positions_under_one_name_are_refused(tmp_path):
+    trades = edited(tmp_path, lambda r: r.assign(Column="BTC"))
+    with pytest.raises(ValueError, match="overlap"):
+        load_vectorbt(trades)
 
 
 def test_cli_input_errors():
